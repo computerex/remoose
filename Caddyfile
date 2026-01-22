@@ -1,0 +1,17 @@
+# Replace with your domain
+remoose.yourdomain.com {
+    # WebSocket endpoint
+    handle /ws {
+        reverse_proxy remoose-server:8080
+    }
+    
+    # Health check endpoint
+    handle /health {
+        reverse_proxy remoose-server:8080
+    }
+    
+    # Default response
+    handle {
+        respond "Remoose Relay Server" 200
+    }
+}
