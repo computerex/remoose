@@ -41,6 +41,8 @@ type Client struct {
 	// Remote screen size for scaling (only used by controlled clients)
 	remoteScreenWidth  int
 	remoteScreenHeight int
+	// GUI state for UI updates
+	guiState *GUIState
 }
 
 // InputHandler interface for platform-specific input handling
@@ -64,9 +66,19 @@ func NewClient(config Config) *Client {
 	}
 }
 
+// NewClientWithGUI creates a client with GUI state
+func NewClientWithGUI(config Config, guiState *GUIState) *Client {
+	return &Client{
+		config:   config,
+		send:     make(chan []byte, 256),
+		done:     make(chan struct{}),
+		guiState: guiState,
+	}
+}
+
 func (c *Client) Connect() error {
 	log.Printf("Connecting to %s...", c.config.ServerURL)
-	
+
 	// Custom dialer with TCP_NODELAY for lower latency
 	dialer := websocket.Dialer{
 		NetDial: func(network, addr string) (net.Conn, error) {
@@ -82,7 +94,7 @@ func (c *Client) Connect() error {
 		},
 		HandshakeTimeout: 10 * time.Second,
 	}
-	
+
 	conn, _, err := dialer.Dial(c.config.ServerURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial failed: %w", err)
@@ -99,7 +111,7 @@ func (c *Client) Connect() error {
 			Role:        c.config.Role,
 		},
 	}
-	
+
 	data, _ := json.Marshal(authMsg)
 	if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
 		return fmt.Errorf("auth send failed: %w", err)
@@ -136,16 +148,16 @@ func (c *Client) Run() error {
 	for {
 		// Reset closeOnce for new connection
 		c.closeOnce = sync.Once{}
-		
+
 		// Start read/write pumps
 		go c.writePump()
 		go c.readPump()
 
 		// Wait for disconnect
 		<-c.done
-		
+
 		log.Println("Disconnected. Reconnecting immediately...")
-		
+
 		// Try to reconnect immediately, then back off
 		backoff := 100 * time.Millisecond
 		maxBackoff := 30 * time.Second
@@ -220,10 +232,29 @@ func (c *Client) handleMessage(msg map[string]interface{}) {
 		peers, _ := data["peers"].([]interface{})
 		log.Printf("Connected! Peers in room: %v", peers)
 
+		// Update GUI state
+		if c.guiState != nil {
+			c.guiState.SetConnected(true)
+			c.guiState.SetStatus("Connected")
+			// Add initial peers
+			for _, p := range peers {
+				if peerStr, ok := p.(string); ok {
+					c.guiState.AddPeer(peerStr, "unknown")
+				}
+			}
+		}
+
 	case protocol.MsgTypeAuthFail:
 		data, _ := msg["data"].(map[string]interface{})
 		reason, _ := data["reason"].(string)
 		log.Printf("Authentication failed: %s", reason)
+
+		// Update GUI state
+		if c.guiState != nil {
+			c.guiState.SetConnected(false)
+			c.guiState.SetConnecting(false)
+			c.guiState.SetStatus("Authentication failed: " + reason)
+		}
 
 	case protocol.MsgTypePeerJoined:
 		data, _ := msg["data"].(map[string]interface{})
@@ -231,19 +262,35 @@ func (c *Client) handleMessage(msg map[string]interface{}) {
 		role, _ := data["role"].(string)
 		log.Printf("Peer joined: %s (%s)", name, role)
 
+		// Update GUI state
+		if c.guiState != nil {
+			c.guiState.AddPeer(name, role)
+		}
+
 	case protocol.MsgTypePeerLeft:
 		data, _ := msg["data"].(map[string]interface{})
 		name, _ := data["machine_name"].(string)
 		log.Printf("Peer left: %s", name)
 
+		// Update GUI state
+		if c.guiState != nil {
+			c.guiState.RemovePeer(name)
+		}
+
 	case protocol.MsgTypeControlStart:
 		if c.config.Role == protocol.RoleControlled {
 			log.Printf("Control started - receiving input")
+			if c.guiState != nil {
+				c.guiState.SetControlling(true)
+			}
 		}
 
 	case protocol.MsgTypeControlEnd:
 		if c.config.Role == protocol.RoleControlled {
 			log.Printf("Control ended")
+			if c.guiState != nil {
+				c.guiState.SetControlling(false)
+			}
 		}
 
 	case protocol.MsgTypeMouseMove:
@@ -251,7 +298,7 @@ func (c *Client) handleMessage(msg map[string]interface{}) {
 			data, _ := msg["data"].(map[string]interface{})
 			dx := int(data["dx"].(float64))
 			dy := int(data["dy"].(float64))
-			
+
 			if c.inputHandler != nil {
 				c.inputHandler.InjectMouseMove(dx, dy)
 			}
@@ -333,7 +380,7 @@ func (c *Client) SendEvent(msgType string, data interface{}) {
 	if err != nil {
 		return
 	}
-	
+
 	select {
 	case c.send <- jsonData:
 	default:
@@ -375,6 +422,12 @@ func (c *Client) Close() {
 	if c.conn != nil {
 		c.conn.Close()
 	}
+	// Update GUI state
+	if c.guiState != nil {
+		c.guiState.SetConnected(false)
+		c.guiState.SetControlling(false)
+		c.guiState.SetStatus("Disconnected")
+	}
 }
 
 func main() {
@@ -385,8 +438,16 @@ func main() {
 	edgeSide := flag.String("edge", "right", "Edge for triggering control: left or right")
 	edgeThreshold := flag.Int("threshold", 5, "Edge detection threshold in pixels")
 	hotkeyOnly := flag.Bool("hotkey", false, "Use only Ctrl+Shift+S to toggle control (no edge detection)")
+	guiMode := flag.Bool("gui", false, "Run with GUI (default: CLI mode)")
 	flag.Parse()
 
+	// GUI mode
+	if *guiMode {
+		runGUIMode()
+		return
+	}
+
+	// CLI mode
 	if *roomCode == "" {
 		fmt.Println("Room code is required. Use -room flag.")
 		flag.PrintDefaults()
@@ -424,7 +485,7 @@ func main() {
 	}
 
 	client := NewClient(config)
-	
+
 	// Handle graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -442,4 +503,49 @@ func main() {
 	if err := client.Run(); err != nil {
 		log.Fatalf("Error: %v", err)
 	}
+}
+
+// runGUIMode runs the client with GUI
+func runGUIMode() {
+	guiState := NewGUIState()
+
+	// Callbacks for GUI interaction
+	startClient := func(gs *GUIState) {
+		config := Config{
+			ServerURL:     gs.ServerURL,
+			RoomCode:      gs.RoomCode,
+			MachineName:   gs.MachineName,
+			Role:          gs.Role,
+			EdgeThreshold: gs.EdgeThreshold,
+			EdgeSide:      gs.EdgeSide,
+			HotkeyOnly:    gs.HotkeyOnly,
+		}
+
+		log.Printf("Remoose Client (GUI) - %s", runtime.GOOS)
+		log.Printf("Machine: %s, Role: %s", config.MachineName, config.Role)
+
+		client := NewClientWithGUI(config, guiState)
+
+		// Connect in a goroutine
+		go func() {
+			if err := client.Connect(); err != nil {
+				log.Printf("Failed to connect: %v", err)
+				guiState.SetStatus("Connection failed: " + err.Error())
+				guiState.SetConnected(false)
+				guiState.SetConnecting(false)
+				return
+			}
+			if err := client.Run(); err != nil {
+				log.Printf("Error: %v", err)
+			}
+		}()
+	}
+
+	stopClient := func() {
+		// This is handled by the client itself when it disconnects
+		log.Println("Disconnect requested from GUI")
+	}
+
+	// Run the GUI (this blocks)
+	RunGUI(guiState, startClient, stopClient)
 }
